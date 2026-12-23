@@ -1,0 +1,609 @@
+# ============================================
+# UH-BERT V7.0: PUBLICATION-READY WITH STATISTICAL RIGOR
+# WITH HF_TOKEN for faster downloads
+# ============================================
+
+import os
+# 🔥 SET YOUR HUGGING FACE TOKEN
+
+
+import pandas as pd
+import numpy as np
+import torch
+import warnings
+warnings.filterwarnings('ignore')
+
+import time
+import random
+from scipy import stats
+from scipy.stats import wilcoxon
+from sklearn.model_selection import StratifiedKFold, cross_val_predict, cross_val_score, train_test_split
+from sklearn.metrics import (
+    accuracy_score, precision_score, recall_score, f1_score,
+    confusion_matrix, balanced_accuracy_score, matthews_corrcoef,
+    roc_auc_score, average_precision_score
+)
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
+import xgboost as xgb
+import lightgbm as lgb
+from tqdm import tqdm
+import joblib
+
+from torch.utils.data import Dataset, DataLoader
+from torch import nn
+from torch.optim import AdamW
+from transformers import DistilBertTokenizer, DistilBertForSequenceClassification
+from transformers.optimization import get_linear_schedule_with_warmup
+
+# ============================================
+# STEP 1: DATA LOADER
+# ============================================
+class UHBERT_DataLoader:
+    def __init__(self):
+        self.df = None
+        self.X_train = None
+        self.X_test = None
+        self.y_train = None
+        self.y_test = None
+        self.meta_train = None
+        self.meta_test = None
+
+    def load_data(self):
+        import kagglehub
+        path = kagglehub.dataset_download("shivamb/real-or-fake-fake-jobposting-prediction")
+
+        df = None
+        for root, dirs, files in os.walk(path):
+            for file in files:
+                if file.endswith('.csv'):
+                    df = pd.read_csv(os.path.join(root, file))
+                    break
+
+        text_cols = ['title', 'company_profile', 'description', 'requirements', 'benefits']
+        available_cols = [col for col in text_cols if col in df.columns]
+        df['text'] = ''
+        for col in available_cols:
+            df['text'] += df[col].fillna('') + ' '
+
+        df['text'] = df['text'].str.lower()
+        df['text'] = df['text'].str.replace(r'[^a-zA-Z0-9\s]', '', regex=True)
+        df = df[df['text'].str.strip() != '']
+        df = df.reset_index(drop=True)
+
+        df['text_length'] = df['text'].str.len()
+        df['word_count'] = df['text'].str.split().str.len()
+        df['has_company_profile'] = df['company_profile'].fillna('').str.len() > 0
+        df['has_requirements'] = df['requirements'].fillna('').str.len() > 0
+        df['has_benefits'] = df['benefits'].fillna('').str.len() > 0
+        df['has_salary'] = df['salary_range'].notna() if 'salary_range' in df.columns else False
+
+        self.df = df
+        print(f"Dataset loaded: {len(df)} samples")
+        print(f"  Legitimate: {np.sum(df['fraudulent']==0)} ({np.sum(df['fraudulent']==0)/len(df)*100:.1f}%)")
+        print(f"  Fraudulent: {np.sum(df['fraudulent']==1)} ({np.sum(df['fraudulent']==1)/len(df)*100:.1f}%)")
+        return df
+
+    def split_data(self, test_size=0.2, random_state=42):
+        X = self.df['text'].values
+        y = self.df['fraudulent'].values
+
+        meta_cols = ['text_length', 'word_count', 'has_company_profile',
+                     'has_requirements', 'has_benefits', 'has_salary']
+        meta = self.df[meta_cols].values
+
+        indices = np.arange(len(X))
+        train_idx, test_idx = train_test_split(
+            indices, test_size=test_size, random_state=random_state, stratify=y
+        )
+
+        self.X_train = X[train_idx]
+        self.X_test = X[test_idx]
+        self.y_train = y[train_idx]
+        self.y_test = y[test_idx]
+        self.meta_train = meta[train_idx]
+        self.meta_test = meta[test_idx]
+
+        print(f"Train: {len(self.X_train)} samples")
+        print(f"Test: {len(self.X_test)} samples")
+        print(f"Metadata features: {self.meta_train.shape[1]}")
+        return self.X_train, self.X_test, self.y_train, self.y_test, self.meta_train, self.meta_test
+
+# ============================================
+# STEP 2: DISTILBERT MODEL
+# ============================================
+class UHBERT_DistilBERT:
+    def __init__(self, max_length=256, batch_size=16, epochs=3, seed=42):
+        self.max_length = max_length
+        self.batch_size = batch_size
+        self.epochs = epochs
+        self.seed = seed
+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.tokenizer = DistilBertTokenizer.from_pretrained('distilbert-base-uncased')
+        self.model = None
+
+        torch.manual_seed(seed)
+        np.random.seed(seed)
+        random.seed(seed)
+
+    class TextDataset(Dataset):
+        def __init__(self, texts, labels, tokenizer, max_length=256):
+            self.texts = texts
+            self.labels = labels
+            self.tokenizer = tokenizer
+            self.max_length = max_length
+
+        def __len__(self):
+            return len(self.texts)
+
+        def __getitem__(self, idx):
+            text = str(self.texts[idx])
+            encoding = self.tokenizer(
+                text,
+                truncation=True,
+                padding='max_length',
+                max_length=self.max_length,
+                return_tensors='pt'
+            )
+            return {
+                'input_ids': encoding['input_ids'].flatten(),
+                'attention_mask': encoding['attention_mask'].flatten(),
+                'labels': torch.tensor(self.labels[idx], dtype=torch.long)
+            }
+
+    def train(self, X_train, y_train):
+        train_dataset = self.TextDataset(X_train, y_train, self.tokenizer, self.max_length)
+        train_loader = DataLoader(train_dataset, batch_size=self.batch_size, shuffle=True)
+
+        self.model = DistilBertForSequenceClassification.from_pretrained(
+            'distilbert-base-uncased',
+            num_labels=2
+        )
+        self.model = self.model.to(self.device)
+
+        class_weights = torch.tensor([1.0, 12.0]).to(self.device)
+        loss_fn = nn.CrossEntropyLoss(weight=class_weights)
+
+        optimizer = AdamW(self.model.parameters(), lr=2e-5, weight_decay=0.01)
+        total_steps = len(train_loader) * self.epochs
+        scheduler = get_linear_schedule_with_warmup(
+            optimizer,
+            num_warmup_steps=int(0.1 * total_steps),
+            num_training_steps=total_steps
+        )
+
+        for epoch in range(self.epochs):
+            self.model.train()
+            total_loss = 0
+            progress_bar = tqdm(train_loader, desc=f"DistilBERT Epoch {epoch+1}/{self.epochs}")
+            for batch in progress_bar:
+                input_ids = batch['input_ids'].to(self.device)
+                attention_mask = batch['attention_mask'].to(self.device)
+                labels = batch['labels'].to(self.device)
+
+                optimizer.zero_grad()
+                outputs = self.model(input_ids, attention_mask=attention_mask)
+                loss = loss_fn(outputs.logits, labels)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+                optimizer.step()
+                scheduler.step()
+
+                total_loss += loss.item()
+                progress_bar.set_postfix({'loss': loss.item()})
+
+            print(f"Epoch {epoch+1} avg loss: {total_loss / len(train_loader):.4f}")
+
+        return self.model
+
+    def predict_proba(self, X):
+        if self.model is None:
+            self.model = DistilBertForSequenceClassification.from_pretrained(
+                'distilbert-base-uncased',
+                num_labels=2
+            )
+            self.model = self.model.to(self.device)
+
+        test_dataset = self.TextDataset(X, [0]*len(X), self.tokenizer, self.max_length)
+        test_loader = DataLoader(test_dataset, batch_size=32, shuffle=False)
+
+        self.model.eval()
+        probabilities = []
+
+        with torch.no_grad():
+            for batch in tqdm(test_loader, desc="DistilBERT Inference"):
+                input_ids = batch['input_ids'].to(self.device)
+                attention_mask = batch['attention_mask'].to(self.device)
+                outputs = self.model(input_ids, attention_mask=attention_mask)
+                probs = torch.softmax(outputs.logits, dim=1)
+                probabilities.extend(probs.cpu().numpy())
+
+        return np.array(probabilities)
+
+# ============================================
+# STEP 3: OOF STACKING WITH 5-FOLD
+# ============================================
+class UHBERT_OOFStacking:
+    def __init__(self, n_folds=5, seed=42):
+        self.n_folds = n_folds
+        self.seed = seed
+        self.meta_model = None
+        self.models = {}
+        self.scaler = StandardScaler()
+
+        np.random.seed(seed)
+        random.seed(seed)
+
+    def train(self, X_train, y_train):
+        self.models = {
+            'xgb': xgb.XGBClassifier(
+                n_estimators=200,
+                max_depth=6,
+                learning_rate=0.1,
+                scale_pos_weight=12,
+                random_state=self.seed,
+                use_label_encoder=False,
+                eval_metric='logloss'
+            ),
+            'rf': RandomForestClassifier(
+                n_estimators=200,
+                max_depth=10,
+                class_weight='balanced',
+                random_state=self.seed
+            ),
+            'lgb': lgb.LGBMClassifier(
+                n_estimators=200,
+                max_depth=6,
+                learning_rate=0.1,
+                scale_pos_weight=12,
+                random_state=self.seed,
+                verbose=-1
+            )
+        }
+
+        X_train_scaled = self.scaler.fit_transform(X_train)
+        cv = StratifiedKFold(n_splits=self.n_folds, shuffle=True, random_state=self.seed)
+
+        oof_predictions = []
+
+        for name, clf in self.models.items():
+            print(f"  Training with OOF: {name}")
+            oof_preds = cross_val_predict(
+                clf, X_train_scaled, y_train, cv=cv, method='predict_proba'
+            )
+            oof_predictions.append(oof_preds[:, 1])
+            clf.fit(X_train_scaled, y_train)
+
+        meta_features = np.column_stack(oof_predictions)
+
+        self.meta_model = HistGradientBoostingClassifier(
+            max_depth=5,
+            learning_rate=0.1,
+            max_iter=100,
+            random_state=self.seed
+        )
+
+        meta_cv_preds = cross_val_predict(
+            self.meta_model, meta_features, y_train, cv=self.n_folds, method='predict'
+        )
+        meta_cv_accuracy = accuracy_score(y_train, meta_cv_preds)
+        print(f"  Meta-model CV Accuracy: {meta_cv_accuracy*100:.2f}%")
+
+        self.meta_model.fit(meta_features, y_train)
+
+    def predict_proba(self, X_test):
+        X_test_scaled = self.scaler.transform(X_test)
+
+        base_predictions = []
+        for name, clf in self.models.items():
+            pred_proba = clf.predict_proba(X_test_scaled)
+            base_predictions.append(pred_proba[:, 1])
+
+        meta_features = np.column_stack(base_predictions)
+
+        predictions = self.meta_model.predict(meta_features)
+        probabilities = self.meta_model.predict_proba(meta_features)
+
+        return predictions, probabilities
+
+# ============================================
+# STEP 4: STATISTICAL TESTS
+# ============================================
+def mcnemar_test(y_true, pred1, pred2):
+    both_correct = np.sum((pred1 == y_true) & (pred2 == y_true))
+    both_wrong = np.sum((pred1 != y_true) & (pred2 != y_true))
+    pred1_correct_pred2_wrong = np.sum((pred1 == y_true) & (pred2 != y_true))
+    pred1_wrong_pred2_correct = np.sum((pred1 != y_true) & (pred2 == y_true))
+
+    contingency = np.array([[both_correct, pred1_correct_pred2_wrong],
+                            [pred1_wrong_pred2_correct, both_wrong]])
+
+    b = contingency[0, 1]
+    c = contingency[1, 0]
+
+    if b + c > 0:
+        chi2 = ((b - c) ** 2) / (b + c)
+        p_value = 1 - stats.chi2.cdf(chi2, 1)
+    else:
+        p_value = 1.0
+
+    return p_value, contingency
+
+def wilcoxon_test(y_true, probs1, probs2):
+    errors1 = np.abs(y_true - probs1[:, 1])
+    errors2 = np.abs(y_true - probs2[:, 1])
+
+    diff = errors1 - errors2
+    diff_nonzero = diff[diff != 0]
+
+    if len(diff_nonzero) > 0:
+        statistic, p_value = wilcoxon(diff_nonzero)
+    else:
+        statistic, p_value = 0, 1.0
+
+    return p_value, statistic
+
+# ============================================
+# STEP 5: MAIN EXPERIMENT
+# ============================================
+def run_experiment(seed, X_train, X_test, y_train, y_test, meta_train, meta_test):
+    print(f"\n{'='*60}")
+    print(f"🔬 Running Experiment with Seed: {seed}")
+    print(f"{'='*60}")
+
+    print("\n🤖 Training DistilBERT...")
+    bert_model = UHBERT_DistilBERT(max_length=256, batch_size=16, epochs=3, seed=seed)
+    bert_model.train(X_train, y_train)
+    bert_probs = bert_model.predict_proba(X_test)
+    bert_preds = (bert_probs[:, 1] >= 0.5).astype(int)
+
+    print("\n📊 Generating OOF DistilBERT probabilities...")
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=seed)
+    oof_bert_probs = np.zeros(len(X_train))
+
+    for fold, (train_idx, val_idx) in enumerate(cv.split(X_train, y_train)):
+        print(f"  Fold {fold+1}/5")
+        X_fold_train = X_train[train_idx]
+        X_fold_val = X_train[val_idx]
+        y_fold_train = y_train[train_idx]
+
+        temp_model = UHBERT_DistilBERT(max_length=256, batch_size=16, epochs=2, seed=seed)
+        temp_model.train(X_fold_train, y_fold_train)
+
+        fold_probs = temp_model.predict_proba(X_fold_val)
+        oof_bert_probs[val_idx] = fold_probs[:, 1]
+
+        del temp_model
+        torch.cuda.empty_cache()
+
+    oof_bert_probs = oof_bert_probs.reshape(-1, 1)
+
+    X_train_combined = np.hstack([meta_train, oof_bert_probs])
+    X_test_combined = np.hstack([meta_test, bert_probs[:, 1].reshape(-1, 1)])
+
+    print("\n🤖 Training OOF Stacking...")
+    stacking = UHBERT_OOFStacking(n_folds=5, seed=seed)
+    stacking.train(X_train_combined, y_train)
+    hybrid_preds, hybrid_probs = stacking.predict_proba(X_test_combined)
+
+    def get_metrics(y_true, y_pred, probs):
+        return {
+            'accuracy': accuracy_score(y_true, y_pred),
+            'precision': precision_score(y_true, y_pred, pos_label=1, zero_division=0),
+            'recall': recall_score(y_true, y_pred, pos_label=1, zero_division=0),
+            'f1': f1_score(y_true, y_pred, pos_label=1, zero_division=0),
+            'bal_acc': balanced_accuracy_score(y_true, y_pred),
+            'mcc': matthews_corrcoef(y_true, y_pred),
+            'roc_auc': roc_auc_score(y_true, probs[:, 1]),
+            'pr_auc': average_precision_score(y_true, probs[:, 1]),
+            'tn': confusion_matrix(y_true, y_pred).ravel()[0],
+            'fp': confusion_matrix(y_true, y_pred).ravel()[1],
+            'fn': confusion_matrix(y_true, y_pred).ravel()[2],
+            'tp': confusion_matrix(y_true, y_pred).ravel()[3]
+        }
+
+    bert_metrics = get_metrics(y_test, bert_preds, bert_probs)
+    hybrid_metrics = get_metrics(y_test, hybrid_preds, hybrid_probs)
+
+    p_value_mcnemar, _ = mcnemar_test(y_test, bert_preds, hybrid_preds)
+    p_value_wilcoxon, _ = wilcoxon_test(y_test, bert_probs, hybrid_probs)
+
+    return {
+        'seed': seed,
+        'bert': bert_metrics,
+        'hybrid': hybrid_metrics,
+        'p_value_mcnemar': p_value_mcnemar,
+        'p_value_wilcoxon': p_value_wilcoxon
+    }
+
+# ============================================
+# STEP 6: MAIN EXECUTION
+# ============================================
+def main():
+    print("="*80)
+    print("🚀 UH-BERT V7.0: PUBLICATION-READY WITH STATISTICAL RIGOR")
+    print("   For IEEE Conference / Q1 Journal Submission")
+    print("="*80)
+
+    start_time = time.time()
+
+    loader = UHBERT_DataLoader()
+    df = loader.load_data()
+    X_train, X_test, y_train, y_test, meta_train, meta_test = loader.split_data()
+
+    print("\n" + "="*60)
+    print("📊 Training Baseline Models")
+    print("="*60)
+    vectorizer = TfidfVectorizer(max_features=1000)
+    X_train_tfidf = vectorizer.fit_transform(X_train).toarray()
+    X_test_tfidf = vectorizer.transform(X_test).toarray()
+
+    baselines = {
+        'Logistic Regression': LogisticRegression(max_iter=1000, class_weight='balanced'),
+        'Random Forest': RandomForestClassifier(n_estimators=200, class_weight='balanced', random_state=42),
+        'XGBoost': xgb.XGBClassifier(n_estimators=200, scale_pos_weight=12, random_state=42,
+                                      use_label_encoder=False, eval_metric='logloss')
+    }
+
+    baseline_results = {}
+    for name, clf in baselines.items():
+        print(f"\nTraining {name}...")
+        clf.fit(X_train_tfidf, y_train)
+        y_pred = clf.predict(X_test_tfidf)
+        probs = clf.predict_proba(X_test_tfidf)
+        baseline_results[name] = {
+            'accuracy': accuracy_score(y_test, y_pred),
+            'precision': precision_score(y_test, y_pred, pos_label=1),
+            'recall': recall_score(y_test, y_pred, pos_label=1),
+            'f1': f1_score(y_test, y_pred, pos_label=1),
+            'roc_auc': roc_auc_score(y_test, probs[:, 1])
+        }
+        print(f"  Accuracy: {baseline_results[name]['accuracy']*100:.2f}% | F1: {baseline_results[name]['f1']:.4f}")
+
+    SEEDS = [42, 123, 456, 789, 101112]
+    all_results = []
+
+    print("\n" + "="*60)
+    print("🔬 Running Experiments with 5 Random Seeds")
+    print("="*60)
+
+    for seed in SEEDS:
+        result = run_experiment(seed, X_train, X_test, y_train, y_test, meta_train, meta_test)
+        all_results.append(result)
+        print(f"\n📊 Seed {seed} Results:")
+        print(f"  DistilBERT: Acc={result['bert']['accuracy']*100:.2f}%, F1={result['bert']['f1']:.4f}")
+        print(f"  Hybrid: Acc={result['hybrid']['accuracy']*100:.2f}%, F1={result['hybrid']['f1']:.4f}")
+        print(f"  McNemar p-value: {result['p_value_mcnemar']:.4f}")
+
+    print("\n" + "="*60)
+    print("📊 AGGREGATED RESULTS (Mean ± Std over 5 Seeds)")
+    print("="*60)
+
+    bert_metrics = {k: [r['bert'][k] for r in all_results] for k in all_results[0]['bert'].keys()}
+    hybrid_metrics = {k: [r['hybrid'][k] for r in all_results] for k in all_results[0]['hybrid'].keys()}
+
+    print(f"\n{'Metric':<15} {'DistilBERT':<25} {'UH-BERT Hybrid':<25}")
+    print("-" * 70)
+    for metric in ['accuracy', 'precision', 'recall', 'f1', 'mcc', 'roc_auc', 'pr_auc']:
+        bert_mean = np.mean(bert_metrics[metric])
+        bert_std = np.std(bert_metrics[metric])
+        hybrid_mean = np.mean(hybrid_metrics[metric])
+        hybrid_std = np.std(hybrid_metrics[metric])
+        print(f"{metric:<15} {bert_mean*100:>6.2f} ± {bert_std*100:>5.2f}%   {hybrid_mean*100:>6.2f} ± {hybrid_std*100:>5.2f}%")
+
+    print("\n" + "="*60)
+    print("📊 STATISTICAL SIGNIFICANCE TESTS")
+    print("="*60)
+
+    p_values_mcnemar = [r['p_value_mcnemar'] for r in all_results]
+    p_values_wilcoxon = [r['p_value_wilcoxon'] for r in all_results]
+
+    print(f"\nMcNemar's Test (paired classification):")
+    print(f"  Mean p-value: {np.mean(p_values_mcnemar):.4f}")
+    print(f"  Significant (p < 0.05): {np.mean(p_values_mcnemar) < 0.05}")
+
+    print(f"\nWilcoxon Signed-Rank Test (paired probabilities):")
+    print(f"  Mean p-value: {np.mean(p_values_wilcoxon):.4f}")
+    print(f"  Significant (p < 0.05): {np.mean(p_values_wilcoxon) < 0.05}")
+
+    best_seed_idx = np.argmax([r['hybrid']['f1'] for r in all_results])
+    best_result = all_results[best_seed_idx]
+
+    print("\n" + "="*60)
+    print(f"📊 BEST SEED: {best_result['seed']} (F1={best_result['hybrid']['f1']:.4f})")
+    print("="*60)
+
+    print(f"\nDistilBERT Confusion Matrix:")
+    print(f"  TN: {best_result['bert']['tn']:6d}   FP: {best_result['bert']['fp']:6d}")
+    print(f"  FN: {best_result['bert']['fn']:6d}   TP: {best_result['bert']['tp']:6d}")
+
+    print(f"\nUH-BERT Hybrid Confusion Matrix:")
+    print(f"  TN: {best_result['hybrid']['tn']:6d}   FP: {best_result['hybrid']['fp']:6d}")
+    print(f"  FN: {best_result['hybrid']['fn']:6d}   TP: {best_result['hybrid']['tp']:6d}")
+
+    print("\n" + "="*80)
+    print("📊 FINAL COMPARISON TABLE (Mean ± Std)")
+    print("="*80)
+    print(f"{'Model':<35} {'Accuracy':>10} {'Recall':>10} {'F1':>10} {'ROC-AUC':>10}")
+    print("-" * 80)
+
+    for name, res in baseline_results.items():
+        print(f"{name:<35} {res['accuracy']*100:>9.2f}% {res['recall']*100:>9.2f}% {res['f1']:>9.4f} {res['roc_auc']:>9.4f}")
+
+    bert_acc_mean = np.mean(bert_metrics['accuracy']) * 100
+    bert_acc_std = np.std(bert_metrics['accuracy']) * 100
+    bert_rec_mean = np.mean(bert_metrics['recall']) * 100
+    bert_rec_std = np.std(bert_metrics['recall']) * 100
+    bert_f1_mean = np.mean(bert_metrics['f1'])
+    bert_f1_std = np.std(bert_metrics['f1'])
+    bert_auc_mean = np.mean(bert_metrics['roc_auc'])
+    bert_auc_std = np.std(bert_metrics['roc_auc'])
+
+    print(f"{'DistilBERT':<35} {bert_acc_mean:>8.2f}±{bert_acc_std:>5.2f}% {bert_rec_mean:>8.2f}±{bert_rec_std:>5.2f}% {bert_f1_mean:>8.4f}±{bert_f1_std:>6.4f} {bert_auc_mean:>8.4f}±{bert_auc_std:>6.4f}")
+
+    hyb_acc_mean = np.mean(hybrid_metrics['accuracy']) * 100
+    hyb_acc_std = np.std(hybrid_metrics['accuracy']) * 100
+    hyb_rec_mean = np.mean(hybrid_metrics['recall']) * 100
+    hyb_rec_std = np.std(hybrid_metrics['recall']) * 100
+    hyb_f1_mean = np.mean(hybrid_metrics['f1'])
+    hyb_f1_std = np.std(hybrid_metrics['f1'])
+    hyb_auc_mean = np.mean(hybrid_metrics['roc_auc'])
+    hyb_auc_std = np.std(hybrid_metrics['roc_auc'])
+
+    print(f"{'UH-BERT Hybrid':<35} {hyb_acc_mean:>8.2f}±{hyb_acc_std:>5.2f}% {hyb_rec_mean:>8.2f}±{hyb_rec_std:>5.2f}% {hyb_f1_mean:>8.4f}±{hyb_f1_std:>6.4f} {hyb_auc_mean:>8.4f}±{hyb_auc_std:>6.4f}")
+
+    results_df = pd.DataFrame()
+    for i, r in enumerate(all_results):
+        row = pd.DataFrame({
+            'seed': [r['seed']],
+            'bert_accuracy': [r['bert']['accuracy']],
+            'bert_f1': [r['bert']['f1']],
+            'bert_recall': [r['bert']['recall']],
+            'hybrid_accuracy': [r['hybrid']['accuracy']],
+            'hybrid_f1': [r['hybrid']['f1']],
+            'hybrid_recall': [r['hybrid']['recall']],
+            'p_value_mcnemar': [r['p_value_mcnemar']]
+        })
+        results_df = pd.concat([results_df, row])
+
+    results_df.to_csv('uhbert_v7_results.csv', index=False)
+    print("\n✅ Results saved to 'uhbert_v7_results.csv'")
+
+    end_time = time.time()
+    total_time = (end_time - start_time) / 60
+
+    print("\n" + "="*80)
+    print("✅ UH-BERT V7.0 COMPLETE!")
+    print("="*80)
+    print(f"\n📊 FINAL PERFORMANCE SUMMARY:")
+    print(f"  Total Training Time: {total_time:.1f} minutes")
+    print(f"  Best Accuracy: {hyb_acc_mean:.2f} ± {hyb_acc_std:.2f}%")
+    print(f"  Best F1-Score: {hyb_f1_mean:.4f} ± {hyb_f1_std:.4f}")
+    print(f"  Best ROC-AUC: {hyb_auc_mean:.4f} ± {hyb_auc_std:.4f}")
+
+    specificity_values = []
+    for r in all_results:
+        tn = r['hybrid']['tn']
+        fp = r['hybrid']['fp']
+        spec = tn / (tn + fp) if (tn + fp) > 0 else 0
+        specificity_values.append(spec)
+    print(f"  False Alarm Rate: {(1 - np.mean(specificity_values))*100:.2f}%")
+    print(f"  Fraud Catch Rate: {hyb_rec_mean:.2f}%")
+
+    print(f"\n📊 STATISTICAL SIGNIFICANCE:")
+    print(f"  McNemar p-value: {np.mean(p_values_mcnemar):.4f}")
+    print(f"  Significant (p < 0.05): {np.mean(p_values_mcnemar) < 0.05}")
+
+    print(f"\n🎯 PUBLICATION READY:")
+    print("  ✅ 5-fold CV")
+    print("  ✅ 5 random seeds")
+    print("  ✅ Mean ± Standard Deviation")
+    print("  ✅ McNemar's Test")
+    print("  ✅ Wilcoxon Test")
+    print("  ✅ Baseline comparisons")
+    print("="*80)
+
+if __name__ == "__main__":
+    main() 
